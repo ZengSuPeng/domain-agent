@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 
@@ -21,9 +22,31 @@ from domain_agent.cloudfare import check_domain_availability
 from domain_agent import gpt
 from domain_agent.archive import check_domains_history
 from domain_agent import unavailable as unavailable_db
+from domain_agent import records as records_db
 from domain_agent.sources import trustpilot
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+
+
+def _configure_stdio():
+    """把 stdout/stderr 固定为 UTF-8，避免日志里的 emoji 把业务请求带崩。
+
+    Windows 下服务通过管道/重定向输出时，Python 默认用 GBK（cp936）编码；
+    gpt.py 等模块日志里带 ⚠️ 之类字符时会抛 UnicodeEncodeError，而合规检测
+    的逐域名 try/except 会把这个日志异常当成「检测失败」返回给前端。
+    errors="replace" 保证即使终端不支持某些字符也不会再抛异常。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            # 某些被捕获/包装过的 stdout 不支持 reconfigure，忽略即可
+            pass
+
+
+_configure_stdio()
 
 # .env 行格式：KEY=VALUE，也兼容 KEY: VALUE 和 export KEY=VALUE
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*$")
@@ -60,6 +83,7 @@ app = FastAPI()
 async def startup():
     """启动时初始化不可用域名库（PostgreSQL 建表；无 DB 时回退到 JSON）。"""
     unavailable_db.init_db()
+    records_db.init_db()
     st = auth.status()
     if st["enabled"]:
         print(
@@ -69,6 +93,12 @@ async def startup():
     else:
         print(f"[auth] 未启用登录校验：{st['reason'] or '未配置 FEISHU_APP_ID / FEISHU_APP_SECRET'}")
     print(f"[cors] 允许的前端 Origin：{', '.join(ALLOWED_ORIGINS)}")
+    if "*" in ALLOWED_ORIGINS:
+        print(
+            "[cors] 警告：CORS_ORIGINS 含 *。浏览器虽然会放行任意来源，"
+            "但登录回跳白名单要求精确 Origin，* 会导致登录后回退到默认前端；"
+            "请改成具体的 Pages 域名。"
+        )
     # 后台预热 Trustpilot 浏览器：先让 AWS WAF 挑战走完、把 token 写进上下文，
     # 否则服务刚启动后的第一批域名会整批卡在挑战页上。
     # 放后台线程，不阻塞启动（首次 Chromium 冷启动要几秒）。
@@ -199,8 +229,21 @@ def api_feishu_login_url(request: Request, redirect: str = ""):
     if not st["configured"]:
         return {"success": False, "message": st["reason"] or "飞书登录未配置"}
 
-    # 只接受白名单 origin，防开放重定向；非法/缺省时回退到默认前端地址
-    target = auth.safe_redirect(request, redirect) or auth.default_frontend(request)
+    # 只接受白名单 origin，防开放重定向；配置错时直接报错，避免把用户送回后端域名
+    target = auth.safe_redirect(request, redirect)
+    if redirect and not target:
+        allowed = auth.allowed_origin_list(request)
+        hint = "（检测到 CORS_ORIGINS 含 *，请改成具体的前端域名）" if "*" in allowed else ""
+        print(f"[auth] 拒绝回跳地址：{redirect}；当前允许的 Origin：{', '.join(allowed)}")
+        return {
+            "success": False,
+            "message": (
+                "登录回跳地址不在白名单内，请把前端域名加入 Render 的 "
+                "FRONTEND_URL / CORS_ORIGINS。当前允许：" + "、".join(allowed) + hint
+            ),
+        }
+    target = target or auth.default_frontend(request)
+    print(f"[auth] 生成授权链接：登录成功后将回跳 {target}")
     redirect_url = auth.redirect_uri(request)
     state = auth.new_state(target)
     return {
@@ -216,10 +259,11 @@ def api_feishu_login_url(request: Request, redirect: str = ""):
 def api_feishu_callback(request: Request, code: str = "", state: str = "", error: str = ""):
     """飞书授权回调：code 换用户信息 -> 签一次性 ticket -> 跳回前端。"""
     # state 已签名，能还原出登录成功后的前端回跳地址；再校验一次 origin 防篡改
-    target = (
-        auth.safe_redirect(request, auth.validate_state(state) or "")
-        or auth.default_frontend(request)
-    )
+    state_target = auth.validate_state(state)
+    target = auth.safe_redirect(request, state_target or "") or auth.default_frontend(request)
+    print(f"[auth] 回调：state={state_target or '无效/已过期'}，回跳 {target}")
+    if not state_target:
+        print("[auth] 警告：state 无效或已过期，回跳地址退化为默认值（请检查 FRONTEND_URL / AUTH_SECRET）")
 
     if error:
         message = (
@@ -273,6 +317,103 @@ def api_auth_logout():
 
     保留这个端点是为了以后加服务端吊销/审计时前端不用改。
     """
+    return {"success": True}
+
+
+# ============ 我的记录 ============
+def _record_user(request: Request) -> dict | None:
+    """取当前登录用户：登录校验通过时由中间件写入 request.state.user。
+
+    本地开发（未启用登录）没有 request.state.user，给一个固定用户方便调试；
+    生产环境不会走到这个分支（中间件会先拦下未登录请求）。
+    """
+    user = getattr(request.state, "user", None)
+    if user:
+        return user
+    if not auth.is_enabled():
+        return {"sub": "local-dev", "name": "本地开发", "tenant": ""}
+    return None
+
+
+@app.post("/api/records")
+def api_save_record(request: Request, payload: dict):
+    """自动保存一次搜索记录（同一用户 + client_id 幂等）。"""
+    user = _record_user(request)
+    if not user:
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        data = records_db.save_record(user, payload or {})
+    except records_db.RecordValidationError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+    except records_db.RecordsUnavailable as exc:
+        print(f"[records] 保存失败：{exc}")
+        return JSONResponse(
+            {"success": False, "message": "「我的记录」暂不可用（数据库未配置或连接失败）"},
+            status_code=503,
+        )
+    return {"success": True, "data": data}
+
+
+@app.get("/api/records")
+def api_list_records(request: Request, limit: int = 20, offset: int = 0):
+    """按当前用户列出搜索记录（摘要，不含 domains，便于分页）。"""
+    user = _record_user(request)
+    if not user:
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    try:
+        data = records_db.list_records(
+            user.get("sub") or user.get("open_id") or "", limit=limit, offset=offset
+        )
+    except records_db.RecordsUnavailable as exc:
+        print(f"[records] 列表查询失败：{exc}")
+        return JSONResponse(
+            {"success": False, "message": "「我的记录」暂不可用（数据库未配置或连接失败）"},
+            status_code=503,
+        )
+    return {"success": True, "data": data}
+
+
+@app.get("/api/records/{record_id}")
+def api_get_record(record_id: str, request: Request):
+    """读取单条记录详情（只能读自己的）。"""
+    user = _record_user(request)
+    if not user:
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        data = records_db.get_record(user.get("sub") or user.get("open_id") or "", record_id)
+    except records_db.RecordNotFound:
+        return JSONResponse({"success": False, "message": "记录不存在"}, status_code=404)
+    except records_db.RecordsUnavailable as exc:
+        print(f"[records] 详情查询失败：{exc}")
+        return JSONResponse(
+            {"success": False, "message": "「我的记录」暂不可用（数据库未配置或连接失败）"},
+            status_code=503,
+        )
+    return {"success": True, "data": data}
+
+
+@app.delete("/api/records/{record_id}")
+def api_delete_record(record_id: str, request: Request):
+    """删除自己的记录。"""
+    user = _record_user(request)
+    if not user:
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        deleted = records_db.delete_record(
+            user.get("sub") or user.get("open_id") or "", record_id
+        )
+    except records_db.RecordNotFound:
+        return JSONResponse({"success": False, "message": "记录不存在"}, status_code=404)
+    except records_db.RecordsUnavailable as exc:
+        print(f"[records] 删除失败：{exc}")
+        return JSONResponse(
+            {"success": False, "message": "「我的记录」暂不可用（数据库未配置或连接失败）"},
+            status_code=503,
+        )
+    if not deleted:
+        return JSONResponse({"success": False, "message": "记录不存在"}, status_code=404)
     return {"success": True}
 
 

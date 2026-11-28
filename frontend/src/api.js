@@ -214,3 +214,43 @@ export async function removeUnavailableDomain(domain) {
   const { data } = await request.delete(`/unavailable-domains/${domain}`)
   return data
 }
+
+/**
+ * 保存一条搜索记录（自动保存；后端按当前登录用户隔离）
+ * @param {Object} payload - {client_id, theme, description, status, error_message, rounds, domains}
+ */
+export async function saveSearchRecord(payload) {
+  const { data } = await request.post('/records', payload)
+  return data
+}
+
+/**
+ * 分页读取当前用户的搜索记录（只返回摘要）
+ */
+export async function getSearchRecords({ limit = 20, offset = 0 } = {}, signal) {
+  const { data } = await request.get('/records', {
+    params: { limit, offset },
+    signal,
+    timeout: 60000,
+  })
+  return data
+}
+
+/**
+ * 读取单条搜索记录详情（含 domains 快照）
+ */
+export async function getSearchRecord(id, signal) {
+  const { data } = await request.get(`/records/${encodeURIComponent(id)}`, {
+    signal,
+    timeout: 60000,
+  })
+  return data
+}
+
+/**
+ * 删除自己的搜索记录
+ */
+export async function deleteSearchRecord(id) {
+  const { data } = await request.delete(`/records/${encodeURIComponent(id)}`, { timeout: 60000 })
+  return data
+}

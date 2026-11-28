@@ -24,6 +24,8 @@
       </div>
       <el-menu :default-active="activeMenu" class="side-menu" @select="onSelect">
         <el-menu-item index="generate">域名生成检测</el-menu-item>
+        <el-menu-item index="domain-check">域名检测</el-menu-item>
+        <el-menu-item index="records">我的记录</el-menu-item>
         <el-menu-item index="unavailable">
           <span class="menu-label">已收录的风险域名</span>
           <el-tag v-if="unavailableDomains.length" size="small" type="info" effect="dark" round>
@@ -110,6 +112,8 @@
         </el-card>
 
         <UnavailableDomains v-if="activeMenu === 'unavailable'" @changed="onBlacklistChanged" />
+        <DomainCheck v-if="activeMenu === 'domain-check'" />
+        <RecordsPage v-if="activeMenu === 'records'" />
       </el-main>
     </el-container>
   </el-container>
@@ -121,7 +125,9 @@ import { ElMessage } from 'element-plus'
 import DomainForm from './components/DomainForm.vue'
 import ThinkingBox from './components/ThinkingBox.vue'
 import DomainTable from './components/DomainTable.vue'
+import DomainCheck from './components/DomainCheck.vue'
 import UnavailableDomains from './components/UnavailableDomains.vue'
+import RecordsPage from './components/RecordsPage.vue'
 import LoginPage from './components/LoginPage.vue'
 import {
   authEnabled,
@@ -143,6 +149,7 @@ import {
   getDeepSeekBalance,
   getDmxapiBalance,
 } from './api'
+import { cloneJson, createRecordSaver, newClientId } from './searchRecord'
 
 // ============ 飞书登录态 ============
 const user = currentUser
@@ -167,9 +174,13 @@ let abortController = null
 
 // ============ 侧边栏导航 ============
 const activeMenu = ref('generate')
-const pageTitle = computed(() =>
-  activeMenu.value === 'unavailable' ? '已收录的风险域名' : '域名生成检测'
-)
+const PAGE_TITLES = {
+  generate: '域名生成检测',
+  'domain-check': '域名检测',
+  records: '我的记录',
+  unavailable: '已收录的风险域名',
+}
+const pageTitle = computed(() => PAGE_TITLES[activeMenu.value] || '域名生成检测')
 
 function onSelect(index) {
   activeMenu.value = index
@@ -233,8 +244,11 @@ function describeBalance(key) {
   return {
     text: d.balance_cny != null ? `¥${d.balance_cny.toFixed(2)}` : '—',
     detail: [
-      d.balance_cny != null ? `余额 ¥${d.balance_cny}` : '',
+      d.balance_cny != null
+        ? `余额 ¥${d.balance_cny}${d.balance_cny < 0 ? '（余额为负，建议尽快充值）' : ''}`
+        : '',
       d.used_cny != null ? `已用 ¥${d.used_cny}` : '',
+      d.request_count != null ? `请求 ${d.request_count} 次` : '',
       d.username || '',
     ]
       .filter(Boolean)
@@ -404,6 +418,10 @@ async function handleLogout() {
     abortController = null
   }
   await logoutAuth()
+  loading.value = false
+  checking.value = false
+  complianceChecking.value = false
+  historyChecking.value = false
   domains.value = []
   thinking.value = ''
   progressText.value = ''
@@ -440,10 +458,31 @@ function waitBlacklist() {
   ])
 }
 
+function snapshotDomains(list = domains.value) {
+  return cloneJson(list)
+}
+
+// 记录保存逻辑与「域名检测」页共用（见 searchRecord.js）：
+// 登录已失效时不保存，避免退出登录后还弹「保存失败」
+const saveSearchRecordSnapshot = createRecordSaver({ enabled: () => !!user.value })
+
 async function handleGenerate({ theme, desc }) {
   console.log('[handleGenerate] 点击生成，参数：', theme, desc)
   if (abortController) abortController.abort()
   abortController = new AbortController()
+  const myController = abortController
+
+  // 一次搜索 = 一条记录；多轮补全只更新这一条，最后统一保存
+  const record = {
+    clientId: newClientId(),
+    theme,
+    description: desc,
+    status: 'failed',
+    error: '',
+    rounds: 1,
+    domains: [],
+    saved: false,
+  }
 
   loading.value = true
   checking.value = false
@@ -460,6 +499,7 @@ async function handleGenerate({ theme, desc }) {
     // 第一轮：正常生成
     const generatedDomains = await generateAndCollect(theme, desc, '初始生成', excludeList)
     if (generatedDomains.length === 0) {
+      record.error = '生成结果为空'
       // 登录态失效时界面已切回登录页，不再叠加「结果为空」的误导提示
       if (user.value) ElMessage.warning('返回结果为空')
       return
@@ -467,14 +507,17 @@ async function handleGenerate({ theme, desc }) {
 
     // 统一初始化
     domains.value = generatedDomains.map((d) => ({ ...d, registrable: null }))
+    record.domains = snapshotDomains()
 
     // Cloudflare 检测
     await runDomainCheck()
+    record.domains = snapshotDomains()
 
     // 可注册不足则补全（最多 3 轮）
     let round = 1
     while (countRegistrable() < MIN_REGISTRABLE && round < MAX_ROUNDS) {
       round++
+      record.rounds = round
       ElMessage.info(
         `可注册域名不足 ${MIN_REGISTRABLE} 个（当前 ${countRegistrable()} 个），正在进行第 ${round} 轮补全...`
       )
@@ -493,34 +536,51 @@ async function handleGenerate({ theme, desc }) {
         .filter((d) => !existingNames.has(d.domain))
         .map((d) => ({ ...d, registrable: null }))
       domains.value.push(...newOnes)
+      record.domains = snapshotDomains()
       // 再次检测可注册性
       await runDomainCheck()
+      record.domains = snapshotDomains()
     }
 
     // 全部完成后，对可注册域名做合规 + 历史痕迹检测
     const registrableDomains = domains.value.filter((d) => d.registrable)
     if (registrableDomains.length > 0) {
       await runComplianceCheck(registrableDomains)
+      record.domains = snapshotDomains()
       await runHistoryCheck(registrableDomains)
+      record.domains = snapshotDomains()
     }
 
     // 检测完成后，将不可用域名入库
     await saveUnavailableDomains()
+    record.status = 'completed'
   } catch (e) {
     if (e.name !== 'AbortError' && e.code !== 'ERR_CANCELED') {
+      record.status = 'failed'
+      record.error = e.message || '未知错误'
       if (user.value) ElMessage.error('请求失败：' + (e.message || '未知错误'))
     } else {
+      record.status = 'interrupted'
+      record.error = '用户中断'
       ElMessage.warning('已中断生成流程')
     }
+    // 仅当这一轮仍是当前流程时才取当前 domains，避免把下一次生成的数据记进来
+    if (abortController === myController) {
+      record.domains = snapshotDomains()
+    }
   } finally {
-    loading.value = false
-    checking.value = false
-    complianceChecking.value = false
-    historyChecking.value = false
-    progressText.value = ''
-    abortController = null
-    // 一轮下来会消耗 token，顺手刷新余额（登录已失效时就没必要再打了）
-    if (user.value) loadBalances()
+    // 新一轮已经接管界面时，不要用旧流程的 finally 重置 loading 等状态
+    if (abortController === myController) {
+      loading.value = false
+      checking.value = false
+      complianceChecking.value = false
+      historyChecking.value = false
+      progressText.value = ''
+      abortController = null
+      // 一轮下来会消耗 token，顺手刷新余额（登录已失效时就没必要再打了）
+      if (user.value) loadBalances()
+    }
+    await saveSearchRecordSnapshot(record)
   }
 }
 

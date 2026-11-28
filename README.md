@@ -68,6 +68,59 @@ Render 上直接在控制台配环境变量（已存在的变量优先，`.env` 
 
 本地想跳过登录：不配 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`，或显式设 `AUTH_DISABLED=1`。
 
+## 我的记录（按用户隔离的搜索历史）
+
+登录后左栏「我的记录」会自动保存每次搜索：主题、风格描述、最终域名快照
+（可注册性、合规风险、历史痕迹）、轮数、状态和时间。**一条记录 = 一次搜索**，
+多轮补全合并成一条；中断/失败也会留记录，状态标为「已中断 / 失败」。
+记录只能本人查看和删除。
+
+### 存储：Neon 免费 Postgres
+
+不能把 JSON 文件放在 Render 上：免费实例的磁盘是临时的，休眠、重启、重新部署
+都会丢；Render 免费 PostgreSQL 30 天后过期。推荐 Neon 免费 Postgres（1GB，
+5 分钟无活动自动挂起、有查询自动恢复）：
+
+1. 在 <https://neon.com> 创建项目，复制连接串（要带 `sslmode=require`）
+2. Render → Environment 添加 `RECORDS_DATABASE_URL=postgresql://...`（首次上线推荐；想共用库则用 `DATABASE_URL`）
+3. 重新部署，日志出现 `[records] 表 search_records 已就绪`
+4. 表和后端索引会自动创建，不需要手动建表
+
+本地开发可以指向本地 Postgres；不配 `DATABASE_URL` 时「我的记录」返回 503，
+其它功能不受影响。
+
+### 数据与接口
+
+表 `search_records` 主要字段：`user_open_id`（飞书 open_id）、`theme`、
+`description`、`domains`（JSONB 快照）、`summary`（JSONB 计数）、`status`
+（completed / interrupted / failed）、`rounds`、`client_id`（幂等）、`created_at`。
+
+| 接口 | 作用 |
+| --- | --- |
+| `POST /api/records` | 保存一条记录（同用户 + client_id 幂等） |
+| `GET /api/records?limit=20&offset=0` | 分页列表（只返回摘要） |
+| `GET /api/records/{id}` | 详情（含 domains 快照） |
+| `DELETE /api/records/{id}` | 删除自己的记录 |
+
+所有接口都要求登录，并且只按 token 里的 `open_id` 读写，前端传不了别人的用户 ID。
+
+### 注意：不要误伤现有的不可用域名库
+
+不可用域名库用的是 `DATABASE_URL`。如果把它直接换成 Neon，黑名单也会跟着切到
+新库，旧库/本地 JSON 里的数据不会自动带过去。
+
+首次上线建议先只配记录库的专用变量：
+
+```ini
+RECORDS_DATABASE_URL=postgresql://...neon...?sslmode=require
+```
+
+这样「我的记录」用 Neon，黑名单继续用原来的 `DATABASE_URL`，互不影响。等黑名单
+也准备迁移时，再把它切到 Neon 并用现有 `POST /api/unavailable-domains` 批量导入。
+
+如果希望两个功能共用一个 Neon 库，也可以不配 `RECORDS_DATABASE_URL`，只把
+`DATABASE_URL` 指向 Neon；但切换前务必先备份/导出旧黑名单。
+
 ## 前端构建（两种模式，别选错）
 
 `frontend/.env.production` 里写的是**生产后端**地址（Render），`vite build` 默认
@@ -119,14 +172,19 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 | `FEISHU_APP_ID` | 飞书应用 App ID |
 | `FEISHU_APP_SECRET` | 飞书应用 App Secret |
 | `FEISHU_REDIRECT_URI` | `https://domain-agent-33im.onrender.com/api/auth/feishu/callback` |
-| `FRONTEND_URL` | Cloudflare Pages 域名，如 `https://domain-agent.pages.dev` |
-| `CORS_ORIGINS` | 同上（多个用逗号分隔，不要带尾部斜杠） |
+| `FRONTEND_URL` | `https://domain-agent-8rw.pages.dev`（换成你的 Pages 正式域名） |
+| `CORS_ORIGINS` | 同上（多个用逗号分隔，不要 `*`、不要空格和尾部斜杠） |
 | `AUTH_REQUIRED` | `1` |
 | `AUTH_SECRET` | 上一步生成的随机串 |
 | `AUTH_SESSION_HOURS` | `12`（可选） |
+| `DATABASE_URL` | Neon 免费 Postgres 连接串（含 `sslmode=require`），用于黑名单；未配 `RECORDS_DATABASE_URL` 时也用于我的记录 |
+| `RECORDS_DATABASE_URL` | 可选；「我的记录」专用连接串（建议首次上线时只配它，避免切走黑名单） |
 | `DEEPSEEK_API_KEY` 等 | 沿用现有配置 |
 
 - **不要**设置 `AUTH_DISABLED`。
+- **不要**把 `CORS_ORIGINS` 设成 `*`：浏览器虽然会放行任意来源，但登录回跳白名单是
+  精确匹配，`*` 会让后端拒绝 Pages 域名并把 ticket 回退到后端域名，表现就是
+  「登录成功后跳到 Render 的 Backend is running 占位页」。
 - `AUTH_REQUIRED=1` 的作用：万一 `FEISHU_APP_ID/SECRET` 漏配，服务会对所有
   `/api/*` 返回 503，而不是静默变成「谁都能访问」。
 - 可选：`AUTH_ALLOWED_TENANT_KEYS` 填本企业 `tenant_key`，即使以后应用可见范围
@@ -157,11 +215,13 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 1. 打开 Cloudflare Pages 域名，应看到飞书登录页（Render 冷启动时首屏最多等 60s 左右）
 2. 扫码登录，应回到 Pages 域名，顶栏显示你的飞书姓名
-3. 未登录直接访问 `https://<render>/api/unavailable-domains` 应返回 401
+3. 未登录直接访问 `https://<render>/api/unavailable-domains` 或 `/api/records` 应返回 401
 4. Render 日志应出现：
    - `[auth] 飞书登录已启用（configured=True, ...）`
    - `[cors] 允许的前端 Origin：https://xxx.pages.dev`
-5. 用一个不在可用范围的账号扫码，应被飞书拒绝（20010），不会跳回 Pages
+   - `[records] 表 search_records 已就绪`（配置了 DATABASE_URL 时）
+5. 登录后打开「我的记录」应为空列表；生成一次后可看到自动保存的记录
+6. 用一个不在可用范围的账号扫码，应被飞书拒绝（20010），不会跳回 Pages
 
 ### 5. 本地与生产构建别混用
 
@@ -170,3 +230,9 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 在本地跑 `npm run build` 后，页面的请求会打到 Render 生产环境，别在本地点
 「生成」或「入库」。
+
+
+
+# render环境变量配置
+
+AUTH_SECRET	用 python -c "import secrets; print(secrets.token_urlsafe(48))" 生成一个固定值(powershell)

@@ -353,6 +353,11 @@ def _allowed_origins(request: Any) -> set[str]:
     return origins
 
 
+def allowed_origin_list(request: Any) -> list[str]:
+    """当前允许的回跳 Origin 列表（用于日志和配置报错提示）。"""
+    return sorted(_allowed_origins(request))
+
+
 def safe_redirect(request: Any, candidate: str) -> str | None:
     """校验前端回跳地址，防止开放重定向（只允许已知 origin）。"""
     if not candidate:

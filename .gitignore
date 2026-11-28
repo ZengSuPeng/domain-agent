@@ -15,6 +15,7 @@ frontend/dist/
 # 敏感配置（不要提交）
 src/domain_agent/config.yaml
 cloud fare config.txt
+DMXAPI.txt
 .env
 .env.local
 .env.production.local
@@ -22,6 +23,7 @@ cloud fare config.txt
 
 # 运行时数据
 src/domain_agent/unavailable_domains.json
+blacklist_backup_*.json
 
 # 测试脚本
 src/domain_agent/test_common_crawl.py

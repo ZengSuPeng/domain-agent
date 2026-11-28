@@ -18,7 +18,10 @@
             v-else-if="row.registrable === false"
             type="info"
           >已注册</el-tag>
-          <el-tag v-else type="warning">检测中...</el-tag>
+          <el-tag
+            v-else
+            type="warning"
+          >{{ readonly ? '未检测' : '检测中...' }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="合规风险" width="100" align="center">
@@ -44,7 +47,7 @@
             v-else-if="row.risk_level === '未知'"
             type="warning"
           >检测失败</el-tag>
-          <el-tag v-else-if="complianceChecking" type="warning">检测中...</el-tag>
+          <el-tag v-else-if="complianceChecking && !readonly" type="warning">检测中...</el-tag>
           <el-tag v-else type="info">未检测</el-tag>
         </template>
       </el-table-column>
@@ -69,7 +72,7 @@
               </el-tag>
             </el-tooltip>
             <el-tag
-              v-else-if="row.registrable === true && historyChecking"
+              v-else-if="row.registrable === true && historyChecking && !readonly"
               type="warning"
               size="small"
             >检测中</el-tag>
@@ -83,7 +86,7 @@
         <template #default="{ row }">
           <div v-if="row.registrable !== true" class="src-empty">—</div>
           <div v-else-if="!srcOf(row, 'trustpilot')" class="src-empty">
-            {{ historyChecking ? '检测中' : '未检测' }}
+            {{ !readonly && historyChecking ? '检测中' : '未检测' }}
           </div>
           <div v-else class="src-cell">
             <div class="src-line">
@@ -112,7 +115,7 @@
         <template #default="{ row }">
           <div v-if="row.registrable !== true" class="src-empty">—</div>
           <div v-else-if="!srcOf(row, 'gridinsoft')" class="src-empty">
-            {{ historyChecking ? '检测中' : '未检测' }}
+            {{ !readonly && historyChecking ? '检测中' : '未检测' }}
           </div>
           <div v-else class="src-cell">
             <div class="src-line">
@@ -137,7 +140,14 @@
         </template>
       </el-table-column>
 
-      <el-table-column prop="reason" label="生成理由" min-width="200" show-overflow-tooltip />
+      <!-- 「域名检测」页是手动输入的域名，没有生成理由，隐藏该列 -->
+      <el-table-column
+        v-if="!hideReason"
+        prop="reason"
+        label="生成理由"
+        min-width="200"
+        show-overflow-tooltip
+      />
       <el-table-column label="风险/痕迹说明" min-width="280">
         <template #default="{ row }">
           <div v-if="hasDetail(row)" class="risk-detail">
@@ -187,6 +197,10 @@ defineProps({
   checking: { type: Boolean, default: false },
   complianceChecking: { type: Boolean, default: false },
   historyChecking: { type: Boolean, default: false },
+  // 只读模式（我的记录详情）：未检测的项显示「未检测」，而不是「检测中...」
+  readonly: { type: Boolean, default: false },
+  // 隐藏「生成理由」列（「域名检测」页是手动输入，没有生成理由）
+  hideReason: { type: Boolean, default: false },
 })
 
 // 痕迹源列表（新增源时只需在这里和 sources/base.py 的 SOURCE_ORDER 同步）
